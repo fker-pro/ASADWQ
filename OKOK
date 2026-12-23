@@ -9155,32 +9155,32 @@ task.spawn(function()
 	end
 end)
 
-do
+pcall(function()
 	local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
 	local dg = pg and pg:FindFirstChild("DefeatGui")
 	local dp = dg and dg:FindFirstChild("DefeatPanel")
 	if dp and dp:IsA("GuiObject") then
 		track(dp:GetPropertyChangedSignal("Visible"):Connect(tryRespawnToTown))
 	end
-end
+end)
 
 -- Security Check watcher: detect the anti-bot dialog, pause, and resume after you solve it.
 -- Detection only - never reads/types/submits the code.
-local function watchSecurityGui(guiObj: Instance?)
-	if not (guiObj and guiObj:IsA("GuiObject")) then
-		return
-	end
-	for _, c in ipairs(securityWatchConns) do
-		if c.Connected then
-			c:Disconnect()
+pcall(function()
+	local function watchSecurityGui(guiObj: Instance?)
+		if not (guiObj and guiObj:IsA("GuiObject")) then
+			return
 		end
+		for _, c in ipairs(securityWatchConns) do
+			if c.Connected then
+				c:Disconnect()
+			end
+		end
+		table.clear(securityWatchConns)
+		table.insert(securityWatchConns, guiObj:GetPropertyChangedSignal("Visible"):Connect(updateSecurityCheckState))
+		table.insert(securityWatchConns, guiObj:GetPropertyChangedSignal("AbsolutePosition"):Connect(updateSecurityCheckState))
 	end
-	table.clear(securityWatchConns)
-	table.insert(securityWatchConns, guiObj:GetPropertyChangedSignal("Visible"):Connect(updateSecurityCheckState))
-	table.insert(securityWatchConns, guiObj:GetPropertyChangedSignal("AbsolutePosition"):Connect(updateSecurityCheckState))
-end
 
-do
 	local function hookSecurityWatch()
 		local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
 		if not pg then
@@ -9204,7 +9204,7 @@ do
 			updateSecurityCheckState()
 		end
 	end)
-end
+end)
 
 -- Initialize
 seedKnownEnemies()
