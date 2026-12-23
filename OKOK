@@ -153,7 +153,42 @@ table.sort(oreTypes, function(a, b)
 end)
 
 -- Config & State
-local CONFIG_FILE = "fker_runegard_cfg.json"
+-- All saves live under the FKER/ folder in the executor workspace. Packed into one
+-- local table to stay under the 200-local register limit on mobile executors.
+local FKER = {
+	dir = "FKER",
+	cfg = "FKER/fker_runegard_cfg.json",
+	autorun = "FKER/fker_runegard_autorun.txt",
+	hopLog = "FKER/fker_runegard_hop_log.txt",
+	profiles = "FKER/fker_runegard_profiles.json",
+}
+function FKER.ensure()
+	if type(makefolder) == "function" then
+		pcall(makefolder, FKER.dir)
+	end
+end
+function FKER.migrate(oldPath: string, newPath: string)
+	if type(isfile) ~= "function" or type(readfile) ~= "function" or type(writefile) ~= "function" then
+		return
+	end
+	local okNew, existsNew = pcall(isfile, newPath)
+	if okNew and existsNew then
+		return
+	end
+	local okOld, existsOld = pcall(isfile, oldPath)
+	if not (okOld and existsOld) then
+		return
+	end
+	local okR, data = pcall(readfile, oldPath)
+	if okR and type(data) == "string" then
+		local okW = pcall(writefile, newPath, data)
+		if okW and type(delfile) == "function" then
+			pcall(delfile, oldPath)
+		end
+	end
+end
+FKER.ensure()
+FKER.migrate("fker_runegard_cfg.json", FKER.cfg)
 local LEGACY_PCT_STEPS = { 30, 50, 70 } -- old cycle-button config only, for migration
 local MOVE_MODES = { "Walk", "Tween" }
 local TWEEN_MIN_SPEED, TWEEN_MAX_SPEED = 16, 80
@@ -479,7 +514,8 @@ local function saveConfig(force: boolean?)
 	}
 	local ok, json = pcall(HttpService.JSONEncode, HttpService, data)
 	if ok and type(json) == "string" then
-		pcall(writefile, CONFIG_FILE, json)
+		FKER.ensure()
+		pcall(writefile, FKER.cfg, json)
 	end
 end
 
@@ -487,11 +523,11 @@ local function loadConfig()
 	if type(isfile) ~= "function" or type(readfile) ~= "function" then
 		return
 	end
-	local existsOk, exists = pcall(isfile, CONFIG_FILE)
+	local existsOk, exists = pcall(isfile, FKER.cfg)
 	if not (existsOk and exists) then
 		return
 	end
-	local readOk, raw = pcall(readfile, CONFIG_FILE)
+	local readOk, raw = pcall(readfile, FKER.cfg)
 	if not (readOk and type(raw) == "string" and raw ~= "") then
 		return
 	end
@@ -695,10 +731,13 @@ local function isBossKnownDead(enemyName: string, currentZone: string): boolean
 	end
 
 	local mf = getMonstersFolder()
+	Timers.bossAbsentSince = Timers.bossAbsentSince or {}
+	local absenceKey = tostring(info.Key or enemyName) .. "@" .. tostring(game.JobId)
 	if mf then
 		for _, m in ipairs(mf:GetChildren()) do
 			if getMonsterDisplayName(m) == enemyName and isAliveMonster(m) then
 				bossDeadUntil[enemyName] = nil
+				Timers.bossAbsentSince[absenceKey] = nil
 				return false
 			end
 		end
@@ -708,8 +747,21 @@ local function isBossKnownDead(enemyName: string, currentZone: string): boolean
 	if deadUntil and os.clock() < deadUntil then
 		return true
 	end
+	-- Some servers leave the timer at 0 while the boss model never spawns at all.
+	-- Give streaming a few seconds, then treat the missing boss as dead so we hop
+	-- instead of standing at the spawn point scanning forever.
 	if type(attr) == "number" and attr <= 0 then
-		return false -- Server says boss is alive (model may still be streaming in)
+		if currentZone == info.WorldZone then
+			local since = Timers.bossAbsentSince[absenceKey]
+			if not since then
+				Timers.bossAbsentSince[absenceKey] = os.clock()
+				return false
+			end
+			if (os.clock() - since) >= 4 then
+				return true
+			end
+		end
+		return false
 	end
 	if currentZone == info.WorldZone then
 		return true
@@ -773,6 +825,9 @@ end
 
 -- Server hop for dead bosses (Auto Battle toggle, saved as autoHopDeadBoss).
 local function selectedDeadBossName(currentZone: string): string?
+	if not Timers.selectedBossTimersReady() then
+		return nil
+	end
 	local foundSelected, allDead = false, true
 	local firstName: string? = nil
 	for enemyName, enabled in pairs(selectedEnemies) do
@@ -794,7 +849,8 @@ local function selectedDeadBossName(currentZone: string): string?
 	return nil
 end
 
-Timers.hopLogFile = "fker_runegard_hop_log.txt"
+Timers.hopLogFile = FKER.hopLog
+FKER.migrate("fker_runegard_hop_log.txt", Timers.hopLogFile)
 
 function Timers.fmtDur(sec: number): string
 	sec = math.max(0, math.floor((tonumber(sec) or 0) + 0.5))
@@ -1282,12 +1338,19 @@ local function hopToAnotherServer(bossName: string): boolean
 	local lower = string.lower(msg)
 	local isFight = string.find(lower, "fight", 1, true) ~= nil
 	local isMoment = string.find(lower, "wait a moment", 1, true) ~= nil
+	-- Account-wide server-switch cooldown ("You can change servers again in 36 s."):
+	-- wait the reported duration, never blacklist the target or hammer Hop.
+	local isCooldown = string.find(lower, "change servers again", 1, true) ~= nil
+		or string.find(lower, "too many", 1, true) ~= nil
 	-- Anything that is not a transient combat/cooldown refusal means the target
 	-- itself is closed, restricted, full, or gone: skip it instead of retrying.
-	local isBadTarget = (not isFight) and (not isMoment)
+	local isBadTarget = (not isFight) and (not isMoment) and (not isCooldown)
 	local waitSec = 1.5
 	if isFight then
 		waitSec = 3
+	elseif isCooldown then
+		local cd = tonumber(string.match(lower, "in (%d+)%s*s")) or tonumber(string.match(lower, "(%d+)")) or 20
+		waitSec = cd + 0.8
 	elseif isMoment then
 		waitSec = 1
 	elseif isBadTarget then
@@ -1309,6 +1372,8 @@ local function hopToAnotherServer(bossName: string): boolean
 	end
 	if isFight then
 		setActionStatus("Current Action: In combat - breaking off before hop...")
+	elseif isCooldown then
+		setActionStatus(string.format("Current Action: Hop cooldown - retrying in %ds", math.ceil(waitSec)))
 	elseif isBadTarget then
 		setActionStatus("Current Action: Skipping bad server - " .. msg .. " - looking for another...")
 	else
@@ -5897,9 +5962,10 @@ do
 
 	local profileCard = makeCard(settingsPage, 2, "Configs")
 	Timers.PF = {
-		file = "fker_runegard_profiles.json",
+		file = FKER.profiles,
 		ui = { rows = {} },
 	}
+	FKER.migrate("fker_runegard_profiles.json", Timers.PF.file)
 	Timers.PF.read = function()
 		local out = {}
 		if type(isfile) == "function" and type(readfile) == "function" then
@@ -5922,6 +5988,7 @@ do
 		if type(writefile) ~= "function" then
 			return
 		end
+		FKER.ensure()
 		local ok, json = pcall(HttpService.JSONEncode, HttpService, Timers.profiles)
 		if ok and type(json) == "string" then
 			pcall(writefile, Timers.PF.file, json)
@@ -8987,8 +9054,10 @@ local function applyAutoRunQueue()
 	if unloaded then
 		return
 	end
+	FKER.ensure()
+	FKER.migrate("fker_runegard_autorun.txt", FKER.autorun)
 	if type(writefile) == "function" then
-		pcall(writefile, "fker_runegard_autorun.txt", autoRunEnabled and "1" or "0")
+		pcall(writefile, FKER.autorun, autoRunEnabled and "1" or "0")
 	end
 	if not autoRunEnabled then
 		return
@@ -9026,10 +9095,15 @@ if type(setthreadidentity) == "function" then
 end
 local flag = "0"
 if type(isfile) == "function" and type(readfile) == "function" then
-	local okF, exists = pcall(isfile, %q)
-	if okF and exists then
-		local okR, data = pcall(readfile, %q)
-		if okR and type(data) == "string" then flag = data end
+	for _, fp in ipairs({ %q, "fker_runegard_autorun.txt" }) do
+		local okF, exists = pcall(isfile, fp)
+		if okF and exists then
+			local okR, data = pcall(readfile, fp)
+			if okR and type(data) == "string" and data ~= "" then
+				flag = data
+				break
+			end
+		end
 	end
 end
 if flag == "1" then
@@ -9067,7 +9141,7 @@ if flag == "1" then
 else
 	print("[FKER AUTORUN] flag is off; not loading")
 end
-]], "fker_runegard_autorun.txt", "fker_runegard_autorun.txt", "fker_runegard.luau")
+]], FKER.autorun, "fker_runegard.luau")
 	pcall(queue_on_teleport, bootstrap)
 end
 
